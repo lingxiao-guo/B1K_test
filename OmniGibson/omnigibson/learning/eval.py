@@ -3,6 +3,9 @@ import cv2
 import hydra
 import json
 import logging
+import matplotlib
+matplotlib.use('Agg')  # Use non-interactive backend for server environments
+import matplotlib.pyplot as plt
 import numpy as np
 import omnigibson as og
 import omnigibson.utils.transform_utils as T
@@ -77,6 +80,10 @@ class Evaluator:
         self.n_success_trials = 0
         self.total_time = 0
         self.robot_action = dict()
+
+        # trajectory storage for plotting
+        self.action_trajectory = []
+        self.actual_trajectory = []
 
         self.env = self.load_env(env_wrapper=self.cfg.env_wrapper)
         self.policy = self.load_policy()
@@ -180,6 +187,49 @@ class Evaluator:
         """
         return [AgentMetric(self.human_stats), TaskMetric(self.human_stats)]
 
+    def _extract_joint_positions(self, obs: dict) -> np.ndarray:
+        """
+        Extract 23D joint positions/velocities from the observation to match action dimensions.
+
+        Args:
+            obs: Observation dictionary (before or after preprocessing)
+
+        Returns:
+            np.ndarray: 23D array matching action dimensions:
+                [base_qvel (3), trunk_qpos (4), arm_left_qpos (7), left_gripper (1),
+                 arm_right_qpos (7), right_gripper (1)]
+        """
+        # Get proprioception tensor (256D for R1Pro)
+        # The key is "robot_r1::proprio" after flattening, or obs["robot_r1"]["proprio"] before flattening
+        if "robot_r1::proprio" in obs:
+            proprio = obs["robot_r1::proprio"]
+        elif "robot_r1" in obs and "proprio" in obs["robot_r1"]:
+            proprio = obs["robot_r1"]["proprio"]
+        else:
+            raise ValueError(f"Could not find proprioception data in observation. Available keys: {obs.keys()}")
+
+        # Convert to numpy if it's a torch tensor
+        if isinstance(proprio, th.Tensor):
+            proprio = proprio.cpu().numpy()
+
+        # Extract components matching the 23D action space
+        base_qvel = proprio[PROPRIOCEPTION_INDICES["R1Pro"]["base_qvel"]]  # 3
+        trunk_qpos = proprio[PROPRIOCEPTION_INDICES["R1Pro"]["trunk_qpos"]]  # 4
+        arm_left_qpos = proprio[PROPRIOCEPTION_INDICES["R1Pro"]["arm_left_qpos"]]  # 7
+        # Left gripper: sum the two gripper joint positions to get width
+        left_gripper = np.array([proprio[PROPRIOCEPTION_INDICES["R1Pro"]["gripper_left_qpos"]].sum()])  # 1
+        arm_right_qpos = proprio[PROPRIOCEPTION_INDICES["R1Pro"]["arm_right_qpos"]]  # 7
+        # Right gripper: sum the two gripper joint positions to get width
+        right_gripper = np.array([proprio[PROPRIOCEPTION_INDICES["R1Pro"]["gripper_right_qpos"]].sum()])  # 1
+
+        # Concatenate to form 23D state
+        actual_state = np.concatenate([
+            base_qvel, trunk_qpos, arm_left_qpos, left_gripper,
+            arm_right_qpos, right_gripper
+        ])
+
+        return actual_state
+
     def step(self) -> Tuple[bool, bool]:
         """
         Performs a single step of the task by executing the policy, interacting with the environment,
@@ -202,7 +252,15 @@ class Evaluator:
         """
         self.robot_action = self.policy.forward(obs=self.obs)
 
+        # Store target action for trajectory plotting
+        self.action_trajectory.append(self.robot_action.cpu().numpy())
+
         obs, _, terminated, truncated, info = self.env.step(self.robot_action, n_render_iterations=1)
+
+        # Extract and store actual joint positions before preprocessing
+        actual_state = self._extract_joint_positions(obs)
+        self.actual_trajectory.append(actual_state)
+
         # process obs
         self.obs = self._preprocess_obs(obs)
 
@@ -352,6 +410,96 @@ class Evaluator:
             metric.start_callback(self.env)
         self.policy.reset()
         self.n_success_trials, self.n_trials = 0, 0
+        # Clear trajectory storage
+        self.action_trajectory = []
+        self.actual_trajectory = []
+
+    def plot_action_trajectories(self, task_name: str, instance_id: int, episode_id: int) -> str:
+        """
+        Plot and save action trajectories comparing target actions from the policy
+        and actual joint positions from proprioception.
+
+        Args:
+            task_name: Name of the task
+            instance_id: Task instance ID
+            episode_id: Episode ID
+
+        Returns:
+            str: Path to the saved plot file
+        """
+        if len(self.action_trajectory) == 0:
+            logger.warning("No trajectory data to plot")
+            return None
+
+        # Convert lists to numpy arrays
+        target_actions = np.array(self.action_trajectory)  # (T, 23)
+        actual_positions = np.array(self.actual_trajectory)  # (T, 23)
+
+        # Create plot directory
+        plot_dir = Path(self.cfg.log_path).expanduser() / "plots"
+        plot_dir.mkdir(parents=True, exist_ok=True)
+
+        # Define action dimension names for better labeling
+        action_names = [
+            "Base X Velocity",
+            "Base Y Velocity",
+            "Base Rotation Velocity",
+            "Torso Joint 0",
+            "Torso Joint 1",
+            "Torso Joint 2",
+            "Torso Joint 3",
+            "Left Arm Joint 0",
+            "Left Arm Joint 1",
+            "Left Arm Joint 2",
+            "Left Arm Joint 3",
+            "Left Arm Joint 4",
+            "Left Arm Joint 5",
+            "Left Arm Joint 6",
+            "Left Gripper",
+            "Right Arm Joint 0",
+            "Right Arm Joint 1",
+            "Right Arm Joint 2",
+            "Right Arm Joint 3",
+            "Right Arm Joint 4",
+            "Right Arm Joint 5",
+            "Right Arm Joint 6",
+            "Right Gripper",
+        ]
+
+        # Create 23 subplots (one per row)
+        fig, axes = plt.subplots(23, 1, figsize=(14, 46))
+
+        # Plot each action dimension
+        for dim in range(23):
+            ax = axes[dim]
+            timesteps = np.arange(len(target_actions))
+
+            # Plot target and actual
+            ax.plot(timesteps, target_actions[:, dim], label='Target', linestyle='--', alpha=0.8, linewidth=1.5, color='blue')
+            ax.plot(timesteps, actual_positions[:, dim], label='Actual', alpha=0.9, linewidth=1.5, color='orange')
+
+            # Formatting
+            ax.set_title(f'Dim {dim}: {action_names[dim]}', fontsize=10, fontweight='bold')
+            ax.set_xlabel('Time Step', fontsize=8)
+            ax.set_ylabel('Value', fontsize=8)
+            ax.legend(loc='upper right', fontsize=8)
+            ax.grid(True, alpha=0.3)
+            ax.tick_params(labelsize=7)
+
+        # Overall title
+        fig.suptitle(f'Action Trajectory: {task_name} Instance {instance_id} Episode {episode_id}',
+                     fontsize=14, fontweight='bold', y=0.9995)
+
+        # Adjust layout
+        plt.tight_layout(rect=[0, 0, 1, 0.9995])
+
+        # Save plot
+        plot_filename = f"{task_name}_inst{instance_id}_ep{episode_id}_trajectories.png"
+        plot_path = plot_dir / plot_filename
+        plt.savefig(plot_path, dpi=150, bbox_inches='tight')
+        plt.close(fig)
+
+        return str(plot_path)
 
     def __enter__(self):
         signal(SIGINT, self._sigint_handler)
@@ -482,6 +630,16 @@ if __name__ == "__main__":
                     metrics.update(metric.gather_results())
                 with open(metrics_path / f"{config.task.name}_{idx}_{epi}.json", "w") as f:
                     json.dump(metrics, f)
+
+                # Plot action trajectories
+                plot_path = evaluator.plot_action_trajectories(
+                    task_name=config.task.name,
+                    instance_id=idx,
+                    episode_id=epi
+                )
+                if plot_path:
+                    logger.info(f"Saved action trajectory plot to {plot_path}")
+
                 # reset video writer
                 if config.write_video:
                     evaluator.video_writer = None
